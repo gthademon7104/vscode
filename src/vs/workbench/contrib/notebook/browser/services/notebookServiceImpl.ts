@@ -20,7 +20,7 @@ import { IAccessibilityService } from 'vs/platform/accessibility/common/accessib
 import { ConfigurationTarget, IConfigurationService } from 'vs/platform/configuration/common/configuration';
 import { IResourceEditorInput } from 'vs/platform/editor/common/editor';
 import { IFileService } from 'vs/platform/files/common/files';
-import { IInstantiationService } from 'vs/platform/instantiation/common/instantiation';
+import { createDecorator, IInstantiationService } from 'vs/platform/instantiation/common/instantiation';
 import { IStorageService, StorageScope, StorageTarget } from 'vs/platform/storage/common/storage';
 import { Memento, MementoObject } from 'vs/workbench/common/memento';
 import { INotebookEditorContribution, notebookPreloadExtensionPoint, notebookRendererExtensionPoint, notebooksExtensionPoint } from 'vs/workbench/contrib/notebook/browser/notebookExtensionPoint';
@@ -41,13 +41,73 @@ import { InstallRecommendedExtensionAction } from 'vs/workbench/contrib/extensio
 import { IUriIdentityService } from 'vs/platform/uriIdentity/common/uriIdentity';
 import { INotebookDocument, INotebookDocumentService } from 'vs/workbench/services/notebook/common/notebookDocumentService';
 import { MergeEditorInput } from 'vs/workbench/contrib/mergeEditor/browser/mergeEditorInput';
-import type { EditorInputWithOptions, IResourceMergeEditorInput } from 'vs/workbench/common/editor';
+import type { EditorInputWithOptions, IResourceDiffEditorInput, IResourceMergeEditorInput } from 'vs/workbench/common/editor';
 import { MultiDiffEditorInput } from 'vs/workbench/contrib/multiDiffEditor/browser/multiDiffEditorInput';
 import { NotebookDiffViewModel } from 'vs/workbench/contrib/notebook/browser/diff/notebookDiffViewModel';
 import { INotebookEditorWorkerService } from 'vs/workbench/contrib/notebook/common/services/notebookWorkerService';
 import { NotebookDiffEditorEventDispatcher } from 'vs/workbench/contrib/notebook/browser/diff/eventDispatcher';
 import { CancellationTokenSource } from 'vs/base/common/cancellation';
 import { SideBySideDiffElementViewModel } from 'vs/workbench/contrib/notebook/browser/diff/diffElementViewModel';
+import { IMultiDiffSourceResolverService, MultiDiffEditorItem, type IMultiDiffSourceResolver, type IResolvedMultiDiffSource } from 'vs/workbench/contrib/multiDiffEditor/browser/multiDiffSourceResolverService';
+
+
+export const ID_NOTEBOOK_MULTI_DIFF_SOURCE_RESOLVER_SERVICE = 'notebookDiffSourceResolverService';
+export const INotebookDiffSourceResolverService = createDecorator<INotebookDiffSourceResolverService>(ID_NOTEBOOK_MULTI_DIFF_SOURCE_RESOLVER_SERVICE);
+
+export interface INotebookDiffSourceResolverService {
+	readonly _serviceBrand: undefined;
+	add(uri: URI, diffEditorInput: IResourceDiffEditorInput & { id: string }): IDisposable;
+}
+
+
+const NotebookMultiDiffEditorScheme = 'multi-cell-notebook-diff-editor';
+export class NotebookDiffSourceResolverService extends Disposable implements IMultiDiffSourceResolver, INotebookDiffSourceResolverService {
+	declare readonly _serviceBrand: undefined;
+	constructor(
+		@IConfigurationService private readonly _configurationService: IConfigurationService,
+		@IInstantiationService private readonly instantiationService: IInstantiationService,
+		@INotebookEditorWorkerService private readonly notebookEditorWorkerService: INotebookEditorWorkerService,
+		@IMultiDiffSourceResolverService multiDiffSourceResolverService: IMultiDiffSourceResolverService,
+	) {
+		super();
+		this._register(multiDiffSourceResolverService.registerResolver(this));
+	}
+
+	private readonly mappedInputs = new ResourceMap<IResourceDiffEditorInput & { id: string } & { disposables: DisposableStore }>();
+	add(uri: URI, diffEditorInput: IResourceDiffEditorInput & { id: string }): IDisposable {
+		const disposables = new DisposableStore();
+		this.mappedInputs.set(uri, { ...diffEditorInput, disposables });
+		return toDisposable(() => { this.mappedInputs.delete(uri); disposables.dispose(); });
+	}
+
+	canHandleUri(uri: URI): boolean {
+		return this.mappedInputs.has(uri);
+	}
+	async resolveDiffSource(uri: URI): Promise<IResolvedMultiDiffSource> {
+		const data = this.mappedInputs.get(uri);
+		if (!data) {
+			throw new Error('No data found');
+		}
+		const { modified, label, description, original, id: notebookProviderInfoId, disposables } = data;
+		const nbInput = disposables.add(NotebookDiffEditorInput.create(this.instantiationService, modified.resource!, label, description, original.resource!, notebookProviderInfoId));
+		const model = disposables.add(await nbInput.resolve());
+		const eventDispatcher = disposables.add(new NotebookDiffEditorEventDispatcher());
+		const vm = disposables.add(new NotebookDiffViewModel(model, this.notebookEditorWorkerService, this.instantiationService, this._configurationService, eventDispatcher, undefined, true));
+		const token = disposables.add(new CancellationTokenSource()).token;
+		await vm.computeDiff(token);
+
+		const resources = vm.items.filter(v => v.type === 'modified').map(v => {
+			const item = v as SideBySideDiffElementViewModel;
+			return new MultiDiffEditorItem(item.original.uri, item.modified.uri, undefined);
+		});
+		return {
+			resources: {
+				value: resources,
+				onDidChange: Event.None
+			}
+		};
+	}
+}
 
 export class NotebookProviderInfoStore extends Disposable {
 
@@ -70,7 +130,8 @@ export class NotebookProviderInfoStore extends Disposable {
 		@IFileService private readonly _fileService: IFileService,
 		@INotebookEditorModelResolverService private readonly _notebookEditorModelResolverService: INotebookEditorModelResolverService,
 		@IUriIdentityService private readonly uriIdentService: IUriIdentityService,
-		@INotebookEditorWorkerService private readonly notebookEditorWorkerService: INotebookEditorWorkerService,
+		// @INotebookEditorWorkerService private readonly notebookEditorWorkerService: INotebookEditorWorkerService,
+		@INotebookDiffSourceResolverService private readonly notebookDiffSourceResolver: INotebookDiffSourceResolverService,
 	) {
 		super();
 
@@ -220,38 +281,18 @@ export class NotebookProviderInfoStore extends Disposable {
 				return { editor: NotebookEditorInput.getOrCreate(this._instantiationService, ref.object.resource, undefined, notebookProviderInfo.id), options };
 			};
 			const notebookDiffEditorInputFactory: DiffEditorInputFactoryFunction = async ({ modified, original, label, description }) => {
-				// return { editor: NotebookDiffEditorInput.create(this._instantiationService, modified.resource!, label, description, original.resource!, notebookProviderInfo.id) };
-
-				const nbInput = NotebookDiffEditorInput.create(this._instantiationService, modified.resource!, label, description, original.resource!, notebookProviderInfo.id);
-				const model = await nbInput.resolve();
-				const eventDispatcher = new NotebookDiffEditorEventDispatcher();
-				const vm = new NotebookDiffViewModel(model, this.notebookEditorWorkerService, this._instantiationService, this._configurationService, eventDispatcher, undefined, true);
-				const token = new CancellationTokenSource();
-				await vm.computeDiff(token.token);
-
-				const multifileInput = MultiDiffEditorInput.fromResourceMultiDiffEditorInput({
+				const multiDiffSource = URI.parse(`${NotebookMultiDiffEditorScheme}:${new Date().getMilliseconds().toString() + Math.random().toString()}`);
+				const diffInput = MultiDiffEditorInput.fromResourceMultiDiffEditorInput({
 					description,
 					isTransient: false,
 					label,
 					options: undefined,
-					multiDiffSource: URI.parse(`multi-cell-notebook-diff-editor:${new Date().getMilliseconds().toString() + Math.random().toString()}`),
-					// resources: vm.items.filter(v => v.type === 'modified' || v.type === 'unchanged').map(v => {
-					resources: vm.items.filter(v => v.type === 'modified').map(v => {
-						const item = v as SideBySideDiffElementViewModel;
-						const modified: IResourceEditorInput = { resource: item.modified.uri, };
-						const original: IResourceEditorInput = { resource: item.original.uri, };
-						return ({ modified, original, label, description });
-					})
+					multiDiffSource,
 				}, this._instantiationService);
-				multifileInput.register(nbInput);
-				multifileInput.register(model);
-				multifileInput.register(vm);
-				multifileInput.register(eventDispatcher);
-				multifileInput.register(token);
+				diffInput.register(this.notebookDiffSourceResolver.add(multiDiffSource, { id: notebookProviderInfo.id, modified, original, label, description }));
 				return {
-					editor: multifileInput
+					editor: diffInput
 				};
-				// return { editor: NotebookDiffEditorInput.create(this._instantiationService, modified.resource!, label, description, original.resource!, notebookProviderInfo.id) };
 			};
 			const mergeEditorInputFactory: MergeEditorInputFactoryFunction = (mergeEditor: IResourceMergeEditorInput): EditorInputWithOptions => {
 				return {
