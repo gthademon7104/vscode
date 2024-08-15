@@ -281,6 +281,9 @@ export class NotebookProviderInfoStore extends Disposable {
 				return { editor: NotebookEditorInput.getOrCreate(this._instantiationService, ref.object.resource, undefined, notebookProviderInfo.id), options };
 			};
 			const notebookDiffEditorInputFactory: DiffEditorInputFactoryFunction = async ({ modified, original, label, description }) => {
+				// if (true) {
+				// 	return { editor: NotebookDiffEditorInput.create(this._instantiationService, modified.resource!, label, description, original.resource!, notebookProviderInfo.id) };
+				// }
 				const multiDiffSource = URI.parse(`${NotebookMultiDiffEditorScheme}:${new Date().getMilliseconds().toString() + Math.random().toString()}`);
 				const diffInput = MultiDiffEditorInput.fromResourceMultiDiffEditorInput({
 					description,
