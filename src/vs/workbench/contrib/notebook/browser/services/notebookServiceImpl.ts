@@ -98,8 +98,13 @@ export class NotebookDiffSourceResolverService extends Disposable implements IMu
 
 		const resources = vm.items.filter(v => v.type === 'modified').map(v => {
 			const item = v as SideBySideDiffElementViewModel;
-			return new MultiDiffEditorItem(item.original.uri, item.modified.uri, undefined);
-		});
+			const originalMetadata = CellUri.generateCellPropertyUri(original.resource!, item.original.handle, Schemas.vscodeNotebookCellMetadata);
+			const modifiedMetadata = CellUri.generateCellPropertyUri(modified.resource!, item.modified.handle, Schemas.vscodeNotebookCellMetadata);
+			return [
+				new MultiDiffEditorItem(item.original.uri, item.modified.uri, undefined),
+				new MultiDiffEditorItem(originalMetadata, modifiedMetadata, item.modified.uri),
+			];
+		}).flat();
 		return {
 			resources: {
 				value: resources,
